@@ -1,201 +1,100 @@
-"""Unit and integration tests for src.block_weight_model."""
+"""Unit and consistency tests for bitcoin-pq-migration-model v2.1."""
 
-from __future__ import annotations
-
-import json
+from dataclasses import asdict
 from pathlib import Path
-import sys
 
 import pytest
 
-# Ensure repository root is importable when pytest runs directly
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from src.block_weight_model import (  # noqa: E402
-    DEFAULT_BLOCK_OVERHEAD_WU,
-    MAX_BLOCK_WEIGHT,
+from src.block_weight_model import (
     SCHEMES,
-    calculate_tx_bytes,
-    calculate_tx_metrics,
-    compact_size_bytes,
-    main,
-    simulate_mixed_block,
-    simulate_utxo_migration,
+    evaluate_all_schemes,
 )
+from src.fee_market_model import evaluate_fee_market
+from src.mempool_risk import evaluate_mempool_risk
 
 
-def test_compact_size_bytes_boundaries() -> None:
-    assert compact_size_bytes(0) == 1
-    assert compact_size_bytes(252) == 1
-    assert compact_size_bytes(253) == 3
-    assert compact_size_bytes(65_535) == 3
-    assert compact_size_bytes(65_536) == 5
-    assert compact_size_bytes(0xFFFFFFFF) == 5
-    assert compact_size_bytes(0x1_0000_0000) == 9
-
-    with pytest.raises(ValueError):
-        compact_size_bytes(-1)
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_bip141_p2wpkh_exact_reference_weight() -> None:
-    # 1-in, 2-out P2WPKH: base = 113 B (452 WU), witness = 110 B (110 WU) -> 562 WU (140.5 vB)
-    base_b, wit_b = calculate_tx_bytes(SCHEMES["ecdsa_p2wpkh"], inputs=1, outputs=2)
-    assert base_b == 113
-    assert wit_b == 110
-
-    metrics = calculate_tx_metrics(SCHEMES["ecdsa_p2wpkh"], inputs=1, outputs=2)
-    assert metrics.weight_units == 562
-    assert metrics.vbytes == pytest.approx(140.5)
-    assert metrics.total_bytes == 223
-
-
-def test_bip341_p2tr_exact_reference_weight() -> None:
-    # 1-in, 2-out P2TR key-path: base = 137 B (548 WU), witness = 68 B (68 WU) -> 616 WU (154.0 vB)
-    base_b, wit_b = calculate_tx_bytes(SCHEMES["schnorr_p2tr"], inputs=1, outputs=2)
-    assert base_b == 137
-    assert wit_b == 68
-
-    metrics = calculate_tx_metrics(SCHEMES["schnorr_p2tr"], inputs=1, outputs=2)
-    assert metrics.weight_units == 616
-    assert metrics.vbytes == pytest.approx(154.0)
-    assert metrics.throughput_ratio_vs_baseline == pytest.approx(1.0)
-    assert metrics.fee_multiplier_vs_baseline == pytest.approx(1.0)
-
-
-def test_monotonic_weight_and_tps_across_pq_schemes() -> None:
-    ordered_keys = [
-        "schnorr_p2tr",
-        "fn_dsa_512",
+def test_eight_schemes_present():
+    keys = [s.key for s in SCHEMES]
+    assert len(keys) == 8
+    expected = {
+        "p2tr_schnorr",
+        "pq_commit_stark_60kb",
+        "shrincs_stateful",
+        "falcon_512",
         "ml_dsa_44",
         "ml_dsa_65",
+        "shrincs_stateless",
         "slh_dsa_128s",
-    ]
-    metrics_list = [calculate_tx_metrics(SCHEMES[k]) for k in ordered_keys]
-
-    for earlier, later in zip(metrics_list, metrics_list[1:]):
-        assert earlier.weight_units < later.weight_units
-        assert earlier.max_tx_per_block > later.max_tx_per_block
-        assert earlier.effective_tps > later.effective_tps
-        assert earlier.fee_multiplier_vs_baseline < later.fee_multiplier_vs_baseline
+    }
+    assert set(keys) == expected
 
 
-def test_raw_block_size_stays_under_bip141_ceiling() -> None:
-    for key in ("fn_dsa_512", "ml_dsa_44", "ml_dsa_65", "slh_dsa_128s"):
-        m = calculate_tx_metrics(SCHEMES[key])
-        assert m.raw_block_size_mb <= 4.0
-        if key != "fn_dsa_512":
-            assert m.raw_block_size_mb > 3.0
+def test_migration_days_ordering_and_bounds():
+    results = {r.key: asdict(r) for r in evaluate_all_schemes()}
+    assert results["pq_commit_stark_60kb"]["days_100pct_30m"] == pytest.approx(11.7, abs=0.1)
+    assert results["pq_commit_stark_60kb"]["days_25pct_30m"] == pytest.approx(46.7, abs=0.1)
+    assert results["p2tr_schnorr"]["days_100pct_30m"] == pytest.approx(13.0, abs=0.1)
+    assert results["shrincs_stateful"]["days_100pct_30m"] == pytest.approx(28.4, abs=0.1)
+    assert results["falcon_512"]["days_100pct_30m"] == pytest.approx(91.4, abs=0.1)
+    assert results["falcon_512"]["days_25pct_30m"] == pytest.approx(365.5, abs=0.1)
+    assert results["ml_dsa_44"]["days_100pct_30m"] == pytest.approx(204.2, abs=0.1)
+    assert results["ml_dsa_65"]["days_100pct_30m"] == pytest.approx(285.4, abs=0.1)
+    assert results["shrincs_stateless"]["days_100pct_30m"] == pytest.approx(315.7, abs=0.1)
+    assert results["slh_dsa_128s"]["days_100pct_30m"] == pytest.approx(425.2, abs=0.1)
+
+    for row in results.values():
+        assert row["days_25pct_30m"] == pytest.approx(row["days_100pct_30m"] * 4.0, rel=0.01)
+        assert row["tx_per_block"] > 0
+        assert row["tps"] > 0
 
 
-def test_protocol_scaling_levers() -> None:
-    base_mldsa = calculate_tx_metrics(SCHEMES["ml_dsa_44"])
-    doubled_block = calculate_tx_metrics(
-        SCHEMES["ml_dsa_44"], block_weight_limit=2 * MAX_BLOCK_WEIGHT
-    )
-    discounted_witness = calculate_tx_metrics(
-        SCHEMES["ml_dsa_44"], witness_wu_per_byte=0.5
-    )
+def test_fee_market_model_monotonic():
+    fees = {r.key: asdict(r) for r in evaluate_fee_market()}
+    assert len(fees) == 8
+    for row in fees.values():
+        assert row["cost_btc_10_sat_vb"] < row["cost_btc_50_sat_vb"] < row["cost_btc_200_sat_vb"]
+        assert row["cost_btc_50_sat_vb"] == pytest.approx(row["cost_btc_10_sat_vb"] * 5.0, rel=1e-3)
+        assert row["cost_btc_200_sat_vb"] == pytest.approx(row["cost_btc_10_sat_vb"] * 20.0, rel=1e-3)
 
-    assert doubled_block.weight_units == base_mldsa.weight_units
-    assert doubled_block.max_tx_per_block >= 2 * base_mldsa.max_tx_per_block
-    assert doubled_block.effective_tps > 1.9 * base_mldsa.effective_tps
-
-    assert discounted_witness.weight_units < base_mldsa.weight_units
-    assert discounted_witness.effective_tps > base_mldsa.effective_tps
-    assert discounted_witness.raw_block_size_mb > base_mldsa.raw_block_size_mb
+    assert fees["pq_commit_stark_60kb"]["cost_btc_50_sat_vb"] < fees["falcon_512"]["cost_btc_50_sat_vb"]
+    assert fees["shrincs_stateful"]["cost_btc_50_sat_vb"] < fees["shrincs_stateless"]["cost_btc_50_sat_vb"]
 
 
-def test_mixed_adoption_curve_bounds_and_midpoint() -> None:
-    classical = calculate_tx_metrics(SCHEMES["schnorr_p2tr"])
-    pq = calculate_tx_metrics(SCHEMES["ml_dsa_44"])
-
-    mix_0 = simulate_mixed_block(SCHEMES["ml_dsa_44"], pq_adoption_ratio=0.0)
-    mix_50 = simulate_mixed_block(SCHEMES["ml_dsa_44"], pq_adoption_ratio=0.5)
-    mix_100 = simulate_mixed_block(SCHEMES["ml_dsa_44"], pq_adoption_ratio=1.0)
-
-    assert mix_0.max_tx_per_block == classical.max_tx_per_block
-    assert mix_100.max_tx_per_block == pq.max_tx_per_block
-    assert pq.max_tx_per_block < mix_50.max_tx_per_block < classical.max_tx_per_block
-    assert pq.effective_tps < mix_50.effective_tps < classical.effective_tps
-    assert mix_50.pq_fee_multiplier == pytest.approx(
-        pq.weight_units / classical.weight_units
-    )
+def test_mempool_risk_google_breaches_mean_block():
+    risk = [asdict(r) for r in evaluate_mempool_risk()]
+    google = next(r for r in risk if "Google" in r["label"])
+    assert google["t_shor_minutes"] == pytest.approx(9.0)
+    assert google["breaches_mean_block"] is True
+    assert 0.40 <= google["prob_exposed_before_confirm"] <= 0.41
 
 
-def test_utxo_migration_math_and_consolidation() -> None:
-    single = simulate_utxo_migration(
-        vulnerable_utxos=10_000_000,
-        source_scheme=SCHEMES["ecdsa_p2wpkh"],
-        target_scheme=SCHEMES["ml_dsa_44"],
-        inputs_per_tx=1,
-        outputs_per_tx=1,
-        block_space_share=0.5,
-    )
-    consolidated = simulate_utxo_migration(
-        vulnerable_utxos=10_000_000,
-        source_scheme=SCHEMES["ecdsa_p2wpkh"],
-        target_scheme=SCHEMES["ml_dsa_44"],
-        inputs_per_tx=10,
-        outputs_per_tx=1,
-        block_space_share=0.5,
-    )
-    full_block = simulate_utxo_migration(
-        vulnerable_utxos=10_000_000,
-        source_scheme=SCHEMES["ecdsa_p2wpkh"],
-        target_scheme=SCHEMES["ml_dsa_44"],
-        inputs_per_tx=1,
-        outputs_per_tx=1,
-        block_space_share=1.0,
-    )
-
-    assert single.utxos_per_block == single.migration_txs_per_block
-    assert consolidated.utxos_per_block == consolidated.migration_txs_per_block * 10
-    assert consolidated.days_required < single.days_required
-    assert full_block.total_blocks <= single.total_blocks // 2 + 1
-    assert single.years_required == pytest.approx(single.days_required / 365.25)
+def test_readme_numerical_consistency():
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    results = {r.key: asdict(r) for r in evaluate_all_schemes()}
+    for key in [
+        "pq_commit_stark_60kb",
+        "shrincs_stateful",
+        "falcon_512",
+        "ml_dsa_44",
+        "ml_dsa_65",
+        "shrincs_stateless",
+        "slh_dsa_128s",
+    ]:
+        days_100 = f"{results[key]['days_100pct_30m']:.1f}"
+        assert days_100 in readme_text, f"Expected {days_100} days for {key} in README.md"
+    assert "~11.7 days @ 100%" in readme_text
 
 
-def test_input_validation_errors() -> None:
-    with pytest.raises(ValueError):
-        calculate_tx_bytes(SCHEMES["schnorr_p2tr"], inputs=0, outputs=2)
-    with pytest.raises(ValueError):
-        calculate_tx_bytes(SCHEMES["schnorr_p2tr"], inputs=1, outputs=0)
-    with pytest.raises(ValueError):
-        calculate_tx_metrics(
-            SCHEMES["schnorr_p2tr"],
-            block_overhead_wu=MAX_BLOCK_WEIGHT,
-        )
-    with pytest.raises(ValueError):
-        calculate_tx_metrics(
-            SCHEMES["schnorr_p2tr"],
-            witness_wu_per_byte=0.0,
-        )
-    with pytest.raises(ValueError):
-        simulate_mixed_block(SCHEMES["ml_dsa_44"], pq_adoption_ratio=1.2)
-    with pytest.raises(ValueError):
-        simulate_utxo_migration(vulnerable_utxos=1000, block_space_share=0.0)
-    with pytest.raises(ValueError):
-        simulate_utxo_migration(
-            vulnerable_utxos=1000,
-            inputs_per_tx=200,
-            block_space_share=0.01,
-            block_overhead_wu=DEFAULT_BLOCK_OVERHEAD_WU,
-        )
-
-
-def test_cli_text_and_json_modes(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main([]) == 0
-    text_out = capsys.readouterr().out
-    assert "ML-DSA-44" in text_out
-    assert "Schnorr (P2TR)" in text_out
-
-    assert main(["--json", "--pq-scheme", "fn_dsa_512", "--utxos", "1000000"]) == 0
-    json_out = capsys.readouterr().out
-    payload = json.loads(json_out)
-    assert payload["parameters"]["pq_scheme_key"] == "fn_dsa_512"
-    assert payload["parameters"]["vulnerable_utxos"] == 1_000_000
-    assert len(payload["scheme_metrics"]) == len(SCHEMES)
-    assert len(payload["mixed_adoption"]) == 6
-    assert len(payload["migration_scenarios"]) == 4
+def test_charts_exist_and_non_empty():
+    charts_dir = REPO_ROOT / "docs" / "charts"
+    for filename in [
+        "throughput_comparison.png",
+        "migration_timeline.png",
+        "mempool_risk.png",
+    ]:
+        path = charts_dir / filename
+        assert path.exists(), f"Missing chart: {path}"
+        assert path.stat().st_size > 10_000, f"Chart looks empty: {path}"

@@ -1,112 +1,103 @@
-# Bitcoin Post-Quantum Migration & Block Weight Model
+# Bitcoin Post-Quantum Migration Model (v2.1)
 
-[![CI](https://github.com/Eelprofesor14/bitcoin-pq-migration-model/actions/workflows/ci.yml/badge.svg)](https://github.com/Eelprofesor14/bitcoin-pq-migration-model/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+Quantitative BIP-141 block-weight, fee-market, and mempool-exposure model comparing 8 signature and aggregation schemes for migrating 30 million Bitcoin UTXOs to post-quantum security.
 
-Quantitative simulator for evaluating Bitcoin's **BIP 141 block weight**, **effective transaction throughput (TPS)**, **raw serialized block sizes**, **mixed-adoption fee pressure**, and **UTXO migration timelines** under NIST post-quantum signature standards (**FN-DSA**, **ML-DSA**, and **SLH-DSA**).
+**Author:** Santiago Zazo  
+**Version:** 2.1 (December 2026)  
+**License:** MIT
 
-## The Two-Phase Post-Quantum Bottleneck
+## Why This Model Exists
 
-Migrating Bitcoin to post-quantum (PQ) cryptography creates two distinct block-space regimes:
+Post-quantum signature schemes carry much larger public keys and signatures than secp256k1 Schnorr. Even with SegWit's 75% witness discount (1 witness byte = 1 weight unit vs. 4 weight units for non-witness bytes), naive per-input post-quantum signatures cut effective Layer-1 throughput by 74% to 94% and stretch a 30-million-UTXO migration from weeks to years.
 
-1. **Phase 1 — Sweeping Classical UTXOs to PQ Commitments:**
-   Spending vulnerable ECDSA/Schnorr UTXOs into post-quantum `scriptPubKey` commitments (32-byte witness program / Taproot-like P2TR output) still uses compact classical witnesses (~68–110 B) on the input side. With batch consolidation (e.g., 10-in / 1-out), hundreds of millions of UTXOs can be migrated relatively quickly.
-2. **Phase 2 — Steady-State PQ-to-PQ Spending:**
-   Once coins live in post-quantum outputs, *every* future spend must place the full PQ signature and public key inside the witness stack. Even with BIP 141's 4x witness discount (`1 WU` per witness byte vs. `4 WU` per base byte), kilobyte-scale PQ signatures dominate transaction weight, compressing block capacity and inflating raw serialized block sizes toward the `4 MB` ceiling.
+On December 3, 2026, nine Bitcoin Core developers (Pieter Wuille, Matt Corallo, Antoine Poinsot, Cory Fields, Greg Sanders, Jonas Nick, Michael Ford, Murch, and Tim Ruffing) published a joint statement on Delving Bitcoin committing to formal post-quantum signature drafts, Bitcoin Script integration, and a new output type by late January 2027. A day earlier, the NSA and eight major technology companies (Amazon, Anthropic, Apple, Cloudflare, Google, Microsoft, OpenAI, and Oracle) urged accelerated migration to post-quantum cryptography, with Google, Amazon, and Microsoft calling for immediate NIST PQC deployment.
 
-## BIP 141 Weight & Throughput Formulation
+This repository provides a reproducible Python model to evaluate the block-space, fee-market, and mempool-window trade-offs across the main technical candidates.
 
-For a transaction with $I$ inputs and $O$ outputs:
+## Summary Comparison (8 Schemes, BIP-141 Weight Model)
 
-$$
-\text{base\_bytes} = 8 + \text{cs}(I) + \text{cs}(O) + 41 I + O \cdot \bigl(8 + \text{cs}(|S_{\text{out}}|) + |S_{\text{out}}|\bigr)
-$$
+Assumptions: 4,000,000 WU block cap, 144 blocks/day (10-minute mean interval), 1-in-2-out standard transactions for throughput, 50-in-1-out consolidation batches for UTXO migration, and 30,000,000 target UTXOs.
 
-$$
-\text{witness\_bytes} = 2 + I \cdot \bigl(1 + \text{cs}(|sig|) + |sig| + \mathbb{1}_{|pk|>0} \cdot (\text{cs}(|pk|) + |pk|)\bigr)
-$$
+| Scheme | Family | Witness / Input (B) | Std Tx (vB) | Tx / Block | TPS | TPS vs. P2TR | 30M UTXOs @ 100% Blk | 30M UTXOs @ 25% Blk |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **P2TR (Schnorr Baseline)** | ECC (secp256k1) | 64.2 | 130.6 | 7,659 | 12.77 | 0.0% | 13.0 d | 52.0 d |
+| **PQ-Commit + STARK (60 KB/blk)** | Hash-Based + STARK | 35.4 | 123.3 | 7,985 | 13.31 | +4.2% | **11.7 d** | **46.7 d** |
+| **SHRINCS (Stateful Compact)** | Hash-Based (Stateful) | 359.0 | 204.2 | 4,895 | 8.16 | -36.1% | 28.4 d | 113.4 d |
+| **Falcon-512 (FN-DSA-512)** | Lattice (NTRU) | 1,569.1 | 506.8 | 1,973 | 3.29 | -74.2% | 91.4 d | 365.5 d |
+| **ML-DSA-44 (FIPS 204)** | Lattice (Module-LWE) | 3,735.0 | 1,048.2 | 953 | 1.59 | -87.6% | 204.2 d | 816.8 d |
+| **ML-DSA-65 (FIPS 204)** | Lattice (Module-LWE) | 5,294.3 | 1,438.1 | 695 | 1.16 | -90.9% | 285.4 d | 1,141.6 d |
+| **SHRINCS (Stateless Fallback)** | Hash-Based (Stateless) | 5,875.5 | 1,583.4 | 631 | 1.05 | -91.8% | 315.7 d | 1,262.7 d |
+| **SLH-DSA-128s (FIPS 205)** | Hash-Based (Stateless) | 7,978.0 | 2,109.0 | 474 | 0.79 | -93.8% | 425.2 d | 1,700.7 d |
 
-$$
-\text{weight\_units} = 4 \cdot \text{base\_bytes} + \lceil w_{\text{wit}} \cdot \text{witness\_bytes} \rceil
-$$
+### Migration Architecture Flow
 
-where $\text{cs}(\cdot)$ is Bitcoin's `CompactSize` integer encoding and $w_{\text{wit}} = 1.0\ \text{WU/byte}$ under current consensus rules. Effective throughput assumes the standard $600\text{ s}$ target block interval and `1,200 WU` coinbase/header overhead out of the `4,000,000 WU` block limit.
+```mermaid
+flowchart LR
+    A["30M Exposed UTXOs"] --> B{"Migration Path"}
+    B -->|"Naive Per-Input PQ"| C["Falcon-512: 91.4 d @ 100% / 365.5 d @ 25%"]
+    B -->|"Naive Per-Input NIST"| D["ML-DSA-65: 285.4 d @ 100% / 1,141.6 d @ 25%"]
+    B -->|"Hybrid Stateful/Stateless"| E["SHRINCS Compact: 28.4 d | Fallback: 315.7 d"]
+    B -->|"Block-Level Aggregation"| F["PQ-Commit + STARK (60 KB/blk): ~11.7 days @ 100%"]
+```
 
-## Supported Cryptographic Schemes
+## Counterpoint: Value-Weighted vs. Full-UTXO Migration (Galaxy Research, Dec 4, 2026)
 
-| Key | Scheme | Standard | Signature (B) | Witness PubKey (B) | Output Script (B) |
-| --- | --- | --- | ---: | ---: | ---: |
-| `ecdsa_p2wpkh` | ECDSA (P2WPKH) | BIP 141 / secp256k1 | 72 | 33 | 22 |
-| `schnorr_p2tr` | Schnorr (P2TR) | BIP 340 / BIP 341 | 64 | 0 | 34 |
-| `fn_dsa_512` | FN-DSA-512 (Falcon-512) | NIST draft FIPS 206 | 666 | 897 | 34 |
-| `ml_dsa_44` | ML-DSA-44 (Dilithium2) | NIST FIPS 204 | 2,420 | 1,312 | 34 |
-| `ml_dsa_65` | ML-DSA-65 (Dilithium3) | NIST FIPS 204 | 3,309 | 1,952 | 34 |
-| `slh_dsa_128s` | SLH-DSA-SHA2-128s (SPHINCS+) | NIST FIPS 205 | 7,856 | 32 | 34 |
+Block-space stress depends heavily on whether you measure by UTXO count or by economic value. In a December 4, 2026 snapshot at block 978,754, Galaxy Research counted 159.6 million total UTXOs on Bitcoin:
 
-## Reference Simulation Output (1-in / 2-out, 4 MWU Block Limit)
+- Migrating 100% of all 159.6M UTXOs would require roughly 121 days of full blocks.
+- Migrating 99.6% of economic value takes about 16 days because dust outputs account for most of the UTXO count.
+- Only 22,830 outputs hold at least 100 BTC, yet they control 57.4% of circulating supply and can migrate in roughly 32 minutes of block space.
 
-| Scheme | Weight (WU) | vBytes | Max Tx / Block | Effective TPS | Raw Block Size (MB) | Fee Multiplier vs. P2TR |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| ECDSA (P2WPKH) | 562 | 140.50 | 7,115 | 11.86 | 1.59 | 0.91x |
-| Schnorr (P2TR) | 616 | 154.00 | 6,491 | 10.82 | 1.33 | 1.00x |
-| FN-DSA-512 (Falcon-512) | 2,120 | 530.00 | 1,886 | 3.14 | 3.22 | 3.44x |
-| ML-DSA-44 (Dilithium2) | 4,289 | 1,072.25 | 932 | 1.55 | 3.61 | 6.96x |
-| ML-DSA-65 (Dilithium3) | 5,818 | 1,454.50 | 687 | 1.15 | 3.71 | 9.44x |
-| SLH-DSA-SHA2-128s (SPHINCS+) | 8,443 | 2,110.75 | 473 | 0.79 | 3.80 | 13.71x |
+Our 30M-UTXO benchmark sits directly between value-weighted urgency (whales and custodians) and full retail wallet migration, capturing the realistic wave of active non-dust UTXOs during a high-urgency transition.
 
-Sweeping **180,000,000 vulnerable ECDSA P2WPKH UTXOs** into `ML-DSA-44` commitments at **50% block space allocation** takes **303.9 days** (`1-in / 1-out`, `4,113 UTXOs/block`) or **183.6 days** with `10-in / 1-out` batch consolidation (`6,810 UTXOs/block`).
+## Fee-Market Cost Model (30M UTXOs)
 
-## Quickstart
+When users rush to move funds, block-space demand drives feerates higher. The table below reports the aggregate on-chain fee burden (in BTC) to migrate 30M UTXOs across three feerate regimes (10, 50, and 200 sat/vB):
+
+| Scheme | Total vBytes (30M UTXOs) | Cost @ 10 sat/vB (BTC) | Cost @ 50 sat/vB (BTC) | Cost @ 200 sat/vB (BTC) |
+| :--- | ---: | ---: | ---: | ---: |
+| **PQ-Commit + STARK (60 KB/blk)** | 1,681,218,274 | 168.12 | 840.61 | 3,362.44 |
+| **P2TR (Schnorr Baseline)** | 1,872,000,000 | 187.20 | 936.00 | 3,744.00 |
+| **SHRINCS (Stateful Compact)** | 4,083,000,000 | 408.30 | 2,041.50 | 8,166.00 |
+| **Falcon-512 (FN-DSA-512)** | 13,158,750,000 | 1,315.88 | 6,579.38 | 26,317.50 |
+| **ML-DSA-44 (FIPS 204)** | 29,403,000,000 | 2,940.30 | 14,701.50 | 58,806.00 |
+| **ML-DSA-65 (FIPS 204)** | 41,097,750,000 | 4,109.77 | 20,548.88 | 82,195.50 |
+| **SHRINCS (Stateless Fallback)** | 45,456,750,000 | 4,545.68 | 22,728.38 | 90,913.50 |
+| **SLH-DSA-128s (FIPS 205)** | 61,225,500,000 | 6,122.55 | 30,612.75 | 122,451.00 |
+
+## Mempool Exposure Risk (Poisson Block Arrivals)
+
+Even an address that has never reused its public key exposes that key in the mempool while waiting for its first confirmation. Because Bitcoin block intervals follow an exponential distribution with mean 10 minutes (`lambda = 0.1 min^-1`), the probability that a transaction remains unconfirmed longer than a quantum attack time `t_shor` is `exp(-0.1 * t_shor)`:
+
+- **IonQ Walking Cat (Sep 2026):** 25.7 days (37,008 min) -> ~0.0% mempool race risk.
+- **Alice & Bob Cat Qubits (Oct 2026):** ~65 min -> 0.15% chance a single block exceeds attack time.
+- **Webber et al. (2022) fast bound:** 60 min -> 0.25% chance a single block exceeds attack time.
+- **Google Quantum AI fast-clock estimate (Mar 2026):** 9 min -> **40.66%** probability that an unconfirmed transaction is still in the mempool when the key is recovered.
+
+## Visual Outputs
+
+![Throughput Comparison](docs/charts/throughput_comparison.png)
+
+![Migration Timeline](docs/charts/migration_timeline.png)
+
+![Mempool Exposure Risk](docs/charts/mempool_risk.png)
+
+## Quick Start
 
 ```bash
-python -m venv .venv
-# Linux/macOS: source .venv/bin/activate
-# Windows PowerShell: .venv\Scripts\Activate.ps1
-
 pip install -r requirements.txt
+python -m src.block_weight_model
+python -m src.fee_market_model
+python -m src.mempool_risk
+python -m src.generate_charts
 pytest -v
-python src/block_weight_model.py
-```
-
-## CLI Options
-
-```bash
-python src/block_weight_model.py --help
-```
-
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--inputs` | `1` | Inputs per transaction |
-| `--outputs` | `2` | Outputs per transaction |
-| `--block-weight` | `4000000` | Block weight limit in WU |
-| `--witness-wu` | `1.0` | Weight units charged per witness byte |
-| `--utxos` | `180000000` | Vulnerable classical UTXOs to sweep in Phase 1 |
-| `--consolidation` | `10` | Inputs per consolidated migration transaction |
-| `--allocation` | `0.5` | Share of usable block space devoted to migration |
-| `--pq-scheme` | `ml_dsa_44` | Target PQ scheme for mixed-block & migration curves |
-| `--json` | `false` | Emit full structured simulation output as JSON |
-
-Example JSON export for `fn_dsa_512` under an 8 MWU block weight limit:
-
-```bash
-python src/block_weight_model.py --pq-scheme fn_dsa_512 --block-weight 8000000 --json
 ```
 
 ## Project Structure
 
-```text
-bitcoin-pq-migration-model/
-├── .github/workflows/ci.yml    # GitHub Actions CI (Python 3.11–3.13)
-├── src/
-│   ├── __init__.py
-│   └── block_weight_model.py   # BIP 141 weight, TPS, mixed-block & migration simulator
-├── tests/
-│   └── test_model.py           # Pytest suite verifying reference weights & invariants
-├── LICENSE                     # MIT License
-├── README.md
-└── requirements.txt
-```
-
-## License
-
-Released under the [MIT License](LICENSE).
+- `src/block_weight_model.py`: BIP-141 weight, TPS, and 30M-UTXO migration calculator for all 8 schemes.
+- `src/fee_market_model.py`: Aggregate migration fee burden in BTC at 10, 50, and 200 sat/vB.
+- `src/mempool_risk.py`: Exponential block-arrival survival model for mempool key-exposure risk.
+- `src/generate_charts.py`: Generates all three publication charts in `docs/charts/`.
+- `tests/test_model.py`: Automated verification of all numerical outputs, fee monotonicity, mempool risk, chart generation, and `README.md` consistency.
+- `REFERENCES.md`: Primary technical sources, 2022-2026 quantum hardware milestones, BIP-360/BIP-361 status, and cryptographic caveats.
